@@ -17,3 +17,4 @@ Setting the **OutChannels** parameter to zero puts the plug-in in a bypass mode 
 
 * v1.0: initial release
 * v1.1: improved support for MIDI All Sounds Off and All Notes Off messages
+* v1.2: better robustness and determinism

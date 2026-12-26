@@ -1,3 +1,7 @@
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
+
 #include "public.sdk/source/vst/vstaudioprocessoralgo.h"
 
 #include "pluginterfaces/vst/ivstevents.h"
@@ -57,12 +61,32 @@ tresult PLUGIN_API Spread::terminate()
 	return result;
 }
 
+void Spread::reset_distribution()
+{
+	counter = 0;
+	rng_state = 1;
+	roundrobin_channel = 0;
+}
+
+void Spread::reset_state()
+{
+	memset(held_notes, 0, sizeof(held_notes));
+	if (note_pool && (pool_size > 0))
+		memset(note_pool, 0, (size_t)pool_size * sizeof(*note_pool)); // all-zero 'next' links chain the slots in order
+	free_list = 0;
+	memset(cstate, 0, sizeof(cstate));
+	soslocked[0] = soslocked[1] = 0;
+	released_here[0] = released_here[1] = 0;
+	sustain_pedal_down = false;
+	sostenuto_pedal_down = false;
+	reset_distribution();
+}
+
 tresult PLUGIN_API Spread::setActive(TBool state)
 {
 	LOG("Spread::setActive called.\n");
 	tresult result = AudioEffect::setActive(state);
-	if (state)
-		counter = 0;
+	reset_state();
 	LOG("Spread::setActive exited with code %d.\n", result);
 	return result;
 }
@@ -75,11 +99,7 @@ tresult PLUGIN_API Spread::setIoMode(IoMode mode)
 
 tresult PLUGIN_API Spread::setProcessing(TBool state)
 {
-	if (state)
-	{
-		counter = 0;
-		srand(0);
-	}
+	reset_distribution();
 	initial_points_sent = false;
 	LOG("Spread::setProcessing called and exited.\n");
 	return kResultOk;
@@ -88,6 +108,7 @@ tresult PLUGIN_API Spread::setProcessing(TBool state)
 tresult PLUGIN_API Spread::setState(IBStream* s)
 {
 	LOG("Spread::setState called.\n");
+	if (!s) return kResultFalse;
 
 	IBStreamer streamer(s, kLittleEndian);
 	unsigned char loaded_oc;
@@ -106,8 +127,7 @@ tresult PLUGIN_API Spread::setState(IBStream* s)
 
 	out_channels = loaded_oc;
 	strategy = loaded_strat;
-	counter = 0;
-	srand(0);
+	reset_distribution();
 
 	LOG("Spread::setState exited successfully.\n");
 	return kResultOk;
@@ -116,9 +136,10 @@ tresult PLUGIN_API Spread::setState(IBStream* s)
 tresult PLUGIN_API Spread::getState(IBStream* s)
 {
 	LOG("Spread::getState called.\n");
+	if (!s) return kResultFalse;
 
 	IBStreamer streamer(s, kLittleEndian);
-	if (!streamer.writeUChar8(out_channels) || !streamer.writeInt32(strategy))
+	if (!streamer.writeUChar8(static_cast<unsigned char>(out_channels)) || !streamer.writeInt32(strategy))
 	{
 		LOG("Spread::getState failed due to streamer error.\n");
 		return kResultFalse;
@@ -170,6 +191,17 @@ static inline int32 discretize(ParamValue value, int32 max_value)
 	return (discrete <= 0) ? 0 : (discrete >= max_value) ? max_value : discrete;
 }
 
+uint32 Spread::next_random()
+{
+	// Simple PRNG: xorshift32
+	uint32 x = rng_state;
+	x ^= x << 13;
+	x ^= x >> 17;
+	x ^= x << 5;
+	rng_state = x;
+	return x;
+}
+
 inline note_pool_index Spread::get_next(pitch_or_index poi)
 {
 	return PoI_IS_PITCH(poi) ? (held_notes[PITCH_OF_PoI(poi)] - 1) : (poi + 1 + note_pool[poi].next);
@@ -178,9 +210,9 @@ inline note_pool_index Spread::get_next(pitch_or_index poi)
 inline void Spread::set_next(pitch_or_index poi, note_pool_index j)
 {
 	if (PoI_IS_PITCH(poi))
-		held_notes[PITCH_OF_PoI(poi)] = j + 1;
+		held_notes[PITCH_OF_PoI(poi)] = static_cast<note_pool_index>(j + 1);
 	else
-		note_pool[poi].next = j - (poi + 1);
+		note_pool[poi].next = static_cast<note_pool_index>(j - (poi + 1));
 }
 
 int16 Spread::delete_next(int32 pitch, pitch_or_index poi, int32* noteId)
@@ -192,8 +224,13 @@ int16 Spread::delete_next(int32 pitch, pitch_or_index poi, int32* noteId)
 	int16 out_channel = note_pool[j].io_channels & 0xF;
 	if (cstate[out_channel].load > 0)
 		--cstate[out_channel].load;
-	if ((sustain_pedal_down || (soslocked[pitch / 64] & (1ULL << pitch))) && (out_channel < out_channels))
-		++cstate[out_channel].susload;
+	if (out_channel < out_channels)
+	{
+		if (sustain_pedal_down)
+			++cstate[out_channel].susload;
+		else if ((pitch >= 0) && (pitch < 128) && (soslocked[pitch / 64] & (1ULL << (pitch % 64))))
+			++cstate[out_channel].sosload;
+	}
 
 	if (noteId)
 		*noteId = note_pool[j].noteId;
@@ -201,72 +238,71 @@ int16 Spread::delete_next(int32 pitch, pitch_or_index poi, int32* noteId)
 	set_next(poi, get_next(j));
 	set_next(j, free_list);
 	free_list = j;
-		
+
 	return out_channel;
 }
 
 int16 Spread::outchannel_of_note(bool delete_it, int16 pitch, int32 noteId, int16 in_channel)
 {
-	pitch_or_index prev = PITCH_TO_PoI(pitch);
-	for (note_pool_index i = get_next(prev); (0 <= i) && (i < pool_size); i = get_next((prev = i)))
+	for (bool useNoteIds : {true, false})
 	{
-		if ((note_pool[i].noteId == noteId) && ((note_pool[i].io_channels >> 4) == in_channel))
-			return delete_it ? delete_next(pitch, prev, nullptr) : (note_pool[i].io_channels & 0xF);
+		pitch_or_index prev = PITCH_TO_PoI(pitch);
+		for (note_pool_index i = get_next(prev); (0 <= i) && (i < pool_size); i = get_next((prev = i)))
+		{
+			const bool id_ok = useNoteIds ? (note_pool[i].noteId == noteId) : ((note_pool[i].noteId == -1) || (noteId == -1));
+			if (id_ok && ((note_pool[i].io_channels >> 4) == in_channel))
+				return delete_it ? delete_next(pitch, prev, nullptr) : static_cast<int16>(note_pool[i].io_channels & 0xF);
+		}
 	}
-
 	return -1;
 }
 
 tresult Spread::emergency_evict(IEventList* events_out, const Event& note_on_event)
 {
-	if (events_out)
+	if (!events_out) return kResultFalse;
+
+	int16 held_pitch = -1;
+	for (int16 pitch = 0; pitch < 128; ++pitch)
 	{
-		int16 held_pitch = -1;
-		for (int16 pitch = 0; pitch < 128; ++pitch)
+		const note_pool_index i = get_next(PITCH_TO_PoI(pitch));
+		if (i >= 0)
 		{
-			const note_pool_index i = get_next(PITCH_TO_PoI(pitch));
-			if (i >= 0)
+			if (get_next(i) >= 0)
 			{
-				if (get_next(i) >= 0)
-				{
-					held_pitch = pitch;
-					break;
-				}
-				else if (held_pitch < 0)
-					held_pitch = pitch;
+				held_pitch = pitch;
+				break;
 			}
+			else if (held_pitch < 0)
+				held_pitch = pitch;
 		}
-		if (held_pitch < 0)
-			return kResultFalse;
-
-		const int32 id = note_pool[get_next(PITCH_TO_PoI(held_pitch))].noteId;
-		const int16 out_channel = delete_next(held_pitch, PITCH_TO_PoI(held_pitch), nullptr);
-		if (out_channel < 0)
-			return kResultFalse;
-		else
-		{
-			Event evt = {};
-			evt.sampleOffset = note_on_event.sampleOffset;
-			evt.ppqPosition = note_on_event.ppqPosition;
-			evt.type = Event::kNoteOffEvent;
-			evt.noteOff.channel = out_channel;
-			evt.noteOff.noteId = id;
-			evt.noteOff.pitch = held_pitch;
-			evt.noteOff.velocity = 1.F;
-			events_out->addEvent(evt);
-		}
-
-		return kResultOk;
 	}
-	else
+	if (held_pitch < 0)
 		return kResultFalse;
+	const note_pool_index victim = get_next(PITCH_TO_PoI(held_pitch));
+	if ((victim < 0) || (victim >= pool_size))
+		return kResultFalse;
+
+	Event evt = {};
+	evt.sampleOffset = note_on_event.sampleOffset;
+	evt.ppqPosition = note_on_event.ppqPosition;
+	evt.type = Event::kNoteOffEvent;
+	evt.noteOff.channel = static_cast<int16>(note_pool[victim].io_channels & 0xF);
+	evt.noteOff.noteId = note_pool[victim].noteId;
+	evt.noteOff.pitch = held_pitch;
+	evt.noteOff.velocity = 1.F;
+	if (events_out->addEvent(evt) != kResultOk)
+		return kResultFalse;
+
+	// Forget the victim only when addEvent succeeds.
+	delete_next(held_pitch, PITCH_TO_PoI(held_pitch), nullptr);
+	return kResultOk;
 }
 
 tresult Spread::add_note(const Event& note_on_event, int16 out_channel, IEventList* events_out)
 {
 	if (free_list >= pool_size)
 	{
-		if (pool_size >= max_held_notes)
+		if (static_cast<uint32>(pool_size) >= max_held_notes)
 		{
 			if (emergency_evict(events_out, note_on_event) != kResultOk)
 				return kResultFalse;
@@ -274,9 +310,10 @@ tresult Spread::add_note(const Event& note_on_event, int16 out_channel, IEventLi
 		else
 		{
 			free_list = pool_size;
-			pool_size = (pool_size <= 0) ? initial_note_pool_size : (pool_size * 2);
-			if (pool_size > max_held_notes)
-				pool_size = max_held_notes;
+			uint32 new_size = (pool_size <= 0) ? initial_note_pool_size : (static_cast<uint32>(pool_size) * 2);
+			if (new_size > max_held_notes)
+				new_size = max_held_notes;
+			pool_size = static_cast<note_pool_index>(new_size);
 			note_in_record* const new_pool = (note_in_record*)realloc(note_pool, pool_size * sizeof(*note_pool));
 			if (new_pool)
 			{
@@ -297,7 +334,7 @@ tresult Spread::add_note(const Event& note_on_event, int16 out_channel, IEventLi
 		return kResultFalse;
 	free_list = get_next(free_list);
 	note_pool[slot].noteId = note_on_event.noteOn.noteId;
-	note_pool[slot].io_channels = (note_on_event.noteOn.channel << 4) | out_channel;
+	note_pool[slot].io_channels = static_cast<uint8>((note_on_event.noteOn.channel << 4) | out_channel);
 	set_next(slot, -1);
 
 	for (pitch_or_index poi = PITCH_TO_PoI(note_on_event.noteOn.pitch), next = get_next(poi); ; next = get_next((poi = next)))
@@ -316,12 +353,12 @@ tresult Spread::add_note(const Event& note_on_event, int16 out_channel, IEventLi
 
 void Spread::set_outchannels(IEventList* events_out, int16 new_oc, int32 offset)
 {
+	// clear sustain-load counters for channels dropped from the output spread
+	for (int16 c = new_oc; c < out_channels; ++c)
+		cstate[c].susload = cstate[c].sosload = 0;
+
 	if (sustain_pedal_down)
 	{
-		// clear sustain-load counters for channels dropped from the output spread
-		for (int16 c = new_oc; c < out_channels; ++c)
-			cstate[c].susload = 0;
-
 		if (events_out)
 		{
 			Event e = {};
@@ -332,7 +369,7 @@ void Spread::set_outchannels(IEventList* events_out, int16 new_oc, int32 offset)
 			// send pedal-off to channels dropped from the output spread
 			for (int16 c = new_oc; c < out_channels; ++c)
 			{
-				e.midiCCOut.channel = c;
+				e.midiCCOut.channel = static_cast<int8>(c);
 				events_out->addEvent(e);
 			}
 
@@ -340,7 +377,7 @@ void Spread::set_outchannels(IEventList* events_out, int16 new_oc, int32 offset)
 			e.midiCCOut.value = 127;
 			for (int16 c = out_channels; c < new_oc; ++c)
 			{
-				e.midiCCOut.channel = c;
+				e.midiCCOut.channel = static_cast<int8>(c);
 				events_out->addEvent(e);
 			}
 		}
@@ -359,7 +396,7 @@ void Spread::broadcast_event(IEventList* events_out, uint8 cc, uint8 value, int3
 		e.midiCCOut.value = value;
 		for (int16 c = 0; c < out_channels; ++c)
 		{
-			e.midiCCOut.channel = c;
+			e.midiCCOut.channel = static_cast<int8>(c);
 			events_out->addEvent(e);
 		}
 	}
@@ -379,7 +416,7 @@ void Spread::release_sustain_pedal(IEventList* events_out, int32 offset)
 	if (sustain_pedal_down)
 	{
 		sustain_pedal_down = false;
-		for (int16 c = 0; c < out_channels; ++c)
+		for (int16 c = 0; c < 16; ++c)
 			cstate[c].susload = 0;
 		broadcast_event(events_out, kCtrlSustainOnOff, 0, offset);
 	}
@@ -409,16 +446,31 @@ void Spread::release_sostenuto_pedal(IEventList* events_out, int32 offset)
 	}
 
 	soslocked[0] = soslocked[1] = 0;
+	for (int16 c = 0; c < 16; ++c)
+		cstate[c].sosload = 0;
 }
 
 tresult Spread::note_on(IEventList* events_out, Event& evt)
 {
+	if (!events_out) return kResultOk; // nowhere to send, so safely drop it
+
 	const int16 in_channel = evt.noteOn.channel;
 	const int16 pitch = evt.noteOn.pitch;
 	if ((0 <= in_channel) && (in_channel < 16) && (0 <= pitch) && (pitch < 128))
 	{
 		int16 out_channel = in_channel;
-		if (!bypass && (out_channels > 0))
+		const uint64 pitch_bit = 1ULL << (pitch % 64);
+		if ((released_here[pitch / 64] & pitch_bit) && ((released_io[pitch] >> 4) == in_channel))
+		{
+			// This note-on was released by a _concurrent_ note-off, which is temporally ambiguous:
+			// it might be a retriggered note (off then on) or a very short note (on then off).
+			// Since we cannot distinguish, we always send such a note-on to the same channel,
+			// preserving the channel's load and passing the ambiguity downstream.
+			// The distribution strategy is not consulted, so its state does not advance.
+			out_channel = static_cast<int16>(released_io[pitch] & 0xF);
+			released_here[pitch / 64] &= ~pitch_bit;
+		}
+		else if (!bypass && (out_channels > 0))
 		{
 			switch (strategy)
 			{
@@ -429,7 +481,7 @@ tresult Spread::note_on(IEventList* events_out, Event& evt)
 					++counter;
 					for (int16 i = 0; i < out_channels; ++i)
 					{
-						uint32 this_load = cstate[i].load + cstate[i].susload;
+						const uint32 this_load = cstate[i].load + cstate[i].susload + cstate[i].sosload;
 						if (this_load < lowest_load)
 						{
 							out_channel = i;
@@ -456,24 +508,29 @@ tresult Spread::note_on(IEventList* events_out, Event& evt)
 
 				case kRandom:
 				{
-					const int max = RAND_MAX - RAND_MAX % out_channels;
-					int r;
+					const uint32 n = static_cast<uint32>(out_channels);
+					const uint32 limit = UINT32_MAX - UINT32_MAX % n;
+					uint32 r;
 					do
 					{
-						r = rand();
-					} while (r >= max);
-					out_channel = r % out_channels;
+						r = next_random();
+					} while (r >= limit);
+					out_channel = static_cast<int16>(r % n);
 				}
 				break;
 			}
 		}
 
+		// A new note on a pitch with no tracked notes is not held by an earlier sostenuto press.
+		if (!held_notes[pitch])
+			soslocked[pitch / 64] &= ~(1ULL << (pitch % 64));
+
 		if (add_note(evt, out_channel, events_out) != kResultOk)
 			return kResultFalse;
 
 		evt.noteOn.channel = out_channel;
-		if (events_out)
-			events_out->addEvent(evt);
+		if (events_out->addEvent(evt) != kResultOk)
+			return kResultFalse;
 	}
 	return kResultOk;
 }
@@ -487,6 +544,10 @@ void Spread::note_off(IEventList* events_out, Event& evt)
 		const int16 out_channel = outchannel_of_note(true, pitch, evt.noteOff.noteId, in_channel);
 		if (out_channel >= 0)
 		{
+			// Remember where this note was, in case a note-on for the same pitch follows at the same sample offset.
+			released_here[pitch / 64] |= 1ULL << (pitch % 64);
+			released_io[pitch] = static_cast<uint8>((in_channel << 4) | out_channel);
+
 			evt.noteOff.channel = out_channel;
 			if (events_out)
 				events_out->addEvent(evt);
@@ -538,8 +599,11 @@ void Spread::release_all(IEventList* events_out, int32 offset, TQuarterNotes pos
 		evt.midiCCOut.controlNumber = cc;
 		evt.midiCCOut.value = evt.midiCCOut.value2 = 0;
 		const int16 n = (out_channels <= 0) ? 16 : out_channels;
-		for (evt.midiCCOut.channel = 0; evt.midiCCOut.channel < n; ++evt.midiCCOut.channel)
+		for (int16 c = 0; c < n; ++c)
+		{
+			evt.midiCCOut.channel = static_cast<int8>(c);
 			events_out->addEvent(evt);
+		}
 	}
 }
 
@@ -556,26 +620,38 @@ static tresult set_parameter(IParameterChanges* params_out, IParamValueQueue*& q
 	return kResultFalse;
 }
 
+static inline void silence_audio_outputs(const ProcessData& data)
+{
+	if (!data.outputs) return;
+
+	const bool is32bit = (data.symbolicSampleSize == kSample32);
+	const bool is64bit = (data.symbolicSampleSize == kSample64);
+	const size_t buffersize = static_cast<size_t>(((data.numSamples >= 0) ? data.numSamples : 0) * (is32bit ? sizeof(Sample32) : sizeof(Sample64)));
+	for (int32 i = 0; i < data.numOutputs; ++i)
+	{
+		AudioBusBuffers& bus = data.outputs[i];
+		const int32 n = (bus.numChannels > 64) ? 64 : bus.numChannels;
+		if ((buffersize > 0) && (n > 0))
+		{
+			if ((is32bit && bus.channelBuffers32) || (is64bit && bus.channelBuffers64))
+			{
+				for (int32 j = 0; j < n; ++j)
+				{
+					if (void* const buffer = is32bit ? static_cast<void*>(bus.channelBuffers32[j]) : static_cast<void*>(bus.channelBuffers64[j]))
+						memset(buffer, 0, buffersize);
+				}
+			}
+		}
+		bus.silenceFlags = (n <= 0) ? 0ULL : (n >= 64) ? ~0ULL : ((1ULL << n) - 1ULL);
+	}
+}
+
 tresult PLUGIN_API Spread::process(ProcessData& data)
 {
 	if (data.numSamples < 0) return kResultFalse;
 
 	// We shouldn't be asked for audio output, but process it anyway (emit silence) to accommodate uncompliant hosts.
-	const bool is32bit = (data.symbolicSampleSize == kSample32);
-	const size_t buffersize = data.numSamples * (is32bit ? sizeof(Sample32) : sizeof(Sample64));
-	if ((is32bit || (data.symbolicSampleSize == kSample64)) && (buffersize > 0))
-	{
-		for (int32 i = 0; i < data.numOutputs; ++i)
-		{
-			for (int32 j = 0; j < data.outputs[i].numChannels; ++j)
-			{
-				if (void* buffer = is32bit ? (void*)data.outputs[i].channelBuffers32[j] : (void*)data.outputs[i].channelBuffers64[j])
-					memset(buffer, 0, buffersize);
-			}
-		}
-	}
-	for (int32 i = 0; i < data.numOutputs; ++i)
-		data.outputs[i].silenceFlags = (1ULL << data.outputs[i].numChannels) - 1ULL;
+	silence_audio_outputs(data);
 
 	IParameterChanges* params_in = data.inputParameterChanges;
 	IParameterChanges* params_out = data.outputParameterChanges;
@@ -587,16 +663,18 @@ tresult PLUGIN_API Spread::process(ProcessData& data)
 	IParamValueQueue* paramQueue[kNumParams] = {};
 	if (params_in)
 	{
-		int32 numParamsChanged = params_in->getParameterCount();
+		const int32 numParamsChanged = params_in->getParameterCount();
 
 		for (int32 i = 0; i < numParamsChanged; ++i)
 		{
-			IParamValueQueue* q = params_in->getParameterData(i);
-			ParamID id = q->getParameterId();
-			if (id < kNumParams)
+			if (IParamValueQueue* q = params_in->getParameterData(i))
 			{
-				paramQueue[id] = q;
-				numParamChanges[id] = q->getPointCount();
+				const ParamID id = q->getParameterId();
+				if (id < kNumParams)
+				{
+					paramQueue[id] = q;
+					numParamChanges[id] = q->getPointCount();
+				}
 			}
 		}
 	}
@@ -604,17 +682,22 @@ tresult PLUGIN_API Spread::process(ProcessData& data)
 	IParamValueQueue* out_queue[kNumParams] = {};
 	if (params_out)
 	{
-		int32 numOutQueues = params_out->getParameterCount();
+		const int32 numOutQueues = params_out->getParameterCount();
 
 		for (int32 i = 0; i < numOutQueues; ++i)
 		{
-			IParamValueQueue* q = params_out->getParameterData(i);
-			ParamID id = q->getParameterId();
-			if (id < kNumParams)
-				out_queue[id] = q;
+			if (IParamValueQueue* q = params_out->getParameterData(i))
+			{
+				const ParamID id = q->getParameterId();
+				if (id < kNumParams)
+					out_queue[id] = q;
+			}
 		}
 	}
 
+	const int32 lastValidOffset = (data.numSamples > 0) ? (data.numSamples - 1) : 0;
+	int32 prevOffset = -1;
+	TQuarterNotes lastPos = 0.;
 	int32 pindex[kNumParams] = {};
 	int32 eindex = 0;
 	for (;;)
@@ -622,7 +705,7 @@ tresult PLUGIN_API Spread::process(ProcessData& data)
 		int32 nextSampleOffset = kMaxInt32;
 		int32 nextId = -1;
 
-		Event evt;
+		Event evt = {};
 		if (eindex < numEvents)
 		{
 			if (events_in->getEvent(eindex, evt) == kResultOk)
@@ -630,39 +713,65 @@ tresult PLUGIN_API Spread::process(ProcessData& data)
 				nextSampleOffset = evt.sampleOffset;
 				nextId = kNumParams + 1;
 			}
-		}
-
-		ParamValue value;
-		for (int32 i = 0; i < kNumParams; ++i)
-		{
-			if (pindex[i] < numParamChanges[i])
+			else
 			{
-				ParamValue v;
-				int32 o;
-				if (paramQueue[i]->getPoint(pindex[i], o, v) == kResultOk)
-				{
-					if (o < nextSampleOffset)
-					{
-						nextSampleOffset = o;
-						value = v;
-						nextId = i;
-					}
-				}
+				++eindex;
+				continue;
 			}
 		}
-		if (value < 0.) value = 0.; else if (value > 1.) value = 1.;
+
+		ParamValue value = 0.;
+		for (int32 i = 0; i < static_cast<int32>(kNumParams); ++i)
+		{
+			while (pindex[i] < numParamChanges[i])
+			{
+				ParamValue v = 0.;
+				int32 o = 0;
+				if (paramQueue[i]->getPoint(pindex[i], o, v) != kResultOk)
+				{
+					pindex[i] = numParamChanges[i]; // unreadable queue: ignore its remaining points
+					break;
+				}
+				if (!std::isfinite(v))
+				{
+					++pindex[i]; // ignore NaN/infinite values
+					continue;
+				}
+
+				// At equal offsets, events are processed before parameter changes.
+				if ((nextId < 0) || (o < nextSampleOffset))
+				{
+					nextSampleOffset = o;
+					value = v;
+					nextId = i;
+				}
+				break;
+			}
+		}
 
 		if (nextId < 0)
 		{
 			// no more note events or parameter changes
 			break;
 		}
-		else if (nextId < kNumParams)
+
+		if (value < 0.) value = 0.; else if (value > 1.) value = 1.;
+
+		int32 outOffset = nextSampleOffset;
+		if (outOffset < 0) outOffset = 0;
+		if (outOffset > lastValidOffset) outOffset = lastValidOffset;
+		if (outOffset != prevOffset)
+		{
+			released_here[0] = released_here[1] = 0;
+			prevOffset = outOffset;
+		}
+
+		if (nextId < static_cast<int32>(kNumParams))
 		{
 			switch (nextId)
 			{
 			case kOutChannels: // number of output channels changed
-				set_outchannels(events_out, discretize(value, 16), nextSampleOffset);
+				set_outchannels(events_out, static_cast<int16>(discretize(value, 16)), outOffset);
 				break;
 
 			case kStrategy: // note distribution strategy changed
@@ -671,41 +780,37 @@ tresult PLUGIN_API Spread::process(ProcessData& data)
 
 			case kSustain: // sustain pedal changed
 				if (value > 0.)
-					press_sustain_pedal(events_out, nextSampleOffset);
+					press_sustain_pedal(events_out, outOffset);
 				else
-					release_sustain_pedal(events_out, nextSampleOffset);
+					release_sustain_pedal(events_out, outOffset);
 				break;
 
 			case kSostenuto: // sostenuto pedal changed
 				if (value > 0.)
-					press_sostenuto_pedal(events_out, nextSampleOffset);
+					press_sostenuto_pedal(events_out, outOffset);
 				else
-					release_sostenuto_pedal(events_out, nextSampleOffset);
+					release_sostenuto_pedal(events_out, outOffset);
 				break;
 
 			case kMuteAll: // release and un-sustain all notes
 				if (value < 0.5)
 				{
-					release_all(events_out, nextSampleOffset, evt.ppqPosition, kCtrlAllSoundsOff);
-					counter = 0;
-					srand(0);
+					release_all(events_out, outOffset, lastPos, kCtrlAllSoundsOff);
+					reset_distribution();
 					for (int16 channel = 0; channel < 16; ++channel)
-						cstate[channel].susload = 0;
-					int32 o = (nextSampleOffset + 1 < data.numSamples) ? (nextSampleOffset + 1) : (data.numSamples - 1);
-					if (o < 0) o = 0; // possible if host flushes parameters by setting numSamples=0
-					set_parameter(params_out, out_queue[kMuteAll], kMuteAll, o, 1.);
+						cstate[channel].susload = cstate[channel].sosload = 0;
+					const int32 muteOffset = (outOffset < lastValidOffset) ? (outOffset + 1) : lastValidOffset;
+					set_parameter(params_out, out_queue[kMuteAll], kMuteAll, muteOffset, 1.);
 				}
 				break;
 
 			case kReleaseAll: // release all notes without un-sustaining
 				if (value < 0.5)
 				{
-					release_all(events_out, nextSampleOffset, evt.ppqPosition, kCtrlAllNotesOff);
-					counter = 0;
-					srand(0);
-					int32 o = (nextSampleOffset + 1 < data.numSamples) ? (nextSampleOffset + 1) : (data.numSamples - 1);
-					if (o < 0) o = 0; // possible if host flushes parameters by setting numSamples=0
-					set_parameter(params_out, out_queue[kReleaseAll], kReleaseAll, o, 1.);
+					release_all(events_out, outOffset, lastPos, kCtrlAllNotesOff);
+					reset_distribution();
+					const int32 releaseOffset = (outOffset < lastValidOffset) ? (outOffset + 1) : lastValidOffset;
+					set_parameter(params_out, out_queue[kReleaseAll], kReleaseAll, releaseOffset, 1.);
 				}
 				break;
 
@@ -718,11 +823,14 @@ tresult PLUGIN_API Spread::process(ProcessData& data)
 		else
 		{
 			// MIDI event
+			evt.sampleOffset = outOffset;
+			if (std::isfinite(evt.ppqPosition))
+				lastPos = evt.ppqPosition;
+
 			switch (evt.type)
 			{
 			case Event::kNoteOnEvent:
-				if (note_on(events_out, evt) != kResultOk)
-					return kResultFalse;
+				note_on(events_out, evt); // on failure, note is dropped
 				break;
 			case Event::kNoteOffEvent:
 				note_off(events_out, evt);
@@ -735,6 +843,8 @@ tresult PLUGIN_API Spread::process(ProcessData& data)
 				// Note expression events have no channel, so just re-broadcast them.
 				if (events_out)
 					events_out->addEvent(evt);
+				break;
+			default:
 				break;
 			}
 			++eindex;
@@ -752,7 +862,7 @@ tresult PLUGIN_API Spread::process(ProcessData& data)
 			sostenuto_pedal_down ? 1. : 0.,			// kSostenutoPedal
 			1.,										// kMuteAll (0=on, 1=off as per MIDI standard)
 			1.,										// kReleaseAll (0=on, 1=off as per MIDI standard)
-			0.,										// kBypass
+			bypass ? 1. : 0.,						// kBypass
 		};
 		for (ParamID i = 0; i < kNumParams; ++i)
 		{

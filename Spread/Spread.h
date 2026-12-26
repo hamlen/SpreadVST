@@ -41,7 +41,6 @@ constexpr const TChar* strategy_name[kNumStrategies] = {
 	STR16("Random")
 };
 
-// Plugin processor GUID - must be unique
 static const FUID SpreadProcessorUID(0x152C7B8D, 0x71604051, 0x8FD3A939, 0x17EB5368);
 
 // -1 = none
@@ -61,7 +60,7 @@ typedef struct {
 } note_in_record;
 
 typedef struct {
-	uint32 load, susload;
+	uint32 load, susload, sosload;
 } out_channel_state;
 
 class Spread : public AudioEffect
@@ -101,6 +100,9 @@ protected:
 	void release_sustain_pedal(IEventList* events_out, int32 offset);
 	void press_sostenuto_pedal(IEventList* events_out, int32 offset);
 	void release_sostenuto_pedal(IEventList* events_out, int32 offset);
+	void reset_distribution();
+	void reset_state();
+	uint32 next_random();
 	tresult note_on(IEventList* events_out, Event& evt);
 	void note_off(IEventList* events_out, Event& evt);
 	void polypressure(IEventList* events_out, Event& evt);
@@ -111,8 +113,9 @@ protected:
 	note_in_record* note_pool = nullptr;
 	note_pool_index free_list = 0; // if free_list == pool_size then no free slots left in held_notes
 	note_pool_index pool_size = 0;
-	uint64 soslocked[2] = {};
+	uint64 soslocked[2] = {}; // bitfield: pitches sustained by sostenuto pedal
 	uint32 counter = 0; // for generating a uniform distribution of values non-randomly
+	uint32 rng_state = 1; // per-instance PRNG state for the Random strategy
 	int32 strategy = kMinLoad;
 	int16 out_channels = 4;
 	int16 roundrobin_channel = 0;
@@ -120,6 +123,10 @@ protected:
 	bool sostenuto_pedal_down = false;
 	bool bypass = false;
 	bool initial_points_sent = false;
+
+	// Per-block state (not saved between process calls)
+	uint64 released_here[2] = {}; // bitfield: pitches whose note-off was at the current sample offset
+	uint8 released_io[128] = {}; // (in_channel << 4) | out_channel of the note released at that offset
 };
 
 #ifdef LOGGING

@@ -88,7 +88,7 @@ tresult PLUGIN_API SpreadController::initialize(FUnknown* context)
 	releaseAllParam->getInfo().defaultNormalizedValue = 1.;
 	parameters.addParameter(releaseAllParam);
 
-	parameters.addParameter(STR16("Bypass"), nullptr, 1, 0., ParameterInfo::kIsBypass, kBypass);
+	parameters.addParameter(STR16("Bypass"), nullptr, 1, 0., ParameterInfo::kCanAutomate | ParameterInfo::kIsBypass, kBypass);
 
 	LOG("SpreadController::initialize exited normally with code %d.\n", result);
 	return result;
@@ -153,7 +153,7 @@ tresult PLUGIN_API SpreadController::getMidiControllerAssignment(int32 busIndex,
 			return kResultTrue;
 		case kCtrlAllNotesOff:
 			tag = kReleaseAll;
-			LOG("SpreadController::getMidiControllerAssignment registered kCtrlResetAllCtrlers.\n");
+			LOG("SpreadController::getMidiControllerAssignment registered kCtrlAllNotesOff.\n");
 			return kResultTrue;
 		}
 	}
